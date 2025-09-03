@@ -1,6 +1,6 @@
 # Weather Information API
 
-A Django REST API that provides weather information for a specific pincode and date using OpenWeatherMap API.
+A Django REST API that provides weather information for a specific pincode and date using OpenWeatherMap API with intelligent caching.
 
 ## Setup
 
@@ -31,25 +31,37 @@ A Django REST API that provides weather information for a specific pincode and d
 
 **Example:**
 ```bash
-curl "http://127.0.0.1:8000/api/weather/?pincode=411014&date=2025-09-03"
+curl "http://127.0.0.1:8000/api/weather/?pincode=370205&date=2025-09-03"
 ```
+*Note: Use today's date or future dates (up to 5 days). Past dates will return an error.*
 
 **Response:**
 ```json
 {
-  "pincode": "411014",
-  "date": "2025-09-03",
-  "location": "Pune",
-  "coordinates": {"latitude": 18.5685, "longitude": 73.9158},
-  "weather": {
-    "temperature": {"current": 25.5, "feels_like": 26.1, "min": 23.2, "max": 27.8},
-    "humidity": 78,
-    "pressure": 1013,
-    "wind": {"speed": 3.5, "direction": 180},
-    "weather": {"main": "Clear", "description": "clear sky", "icon": "01d"}
-  }
+    "pincode": "370205",
+    "date": "2025-09-03",
+    "location_name": "Adipur",
+    "latitude": 23.0717,
+    "longitude": 70.0895,
+    "temperature_current": 28.43,
+    "temperature_feels_like": 30.78,
+    "temperature_min": 28.43,
+    "temperature_max": 28.43,
+    "humidity": 65,
+    "pressure": 1005,
+    "wind_speed": 6.6,
+    "weather_main": "Clouds",
+    "weather_description": "scattered clouds",
+    "weather_icon": "03n",
+    "clouds": 30
 }
 ```
+
+## Features
+
+- **Smart Caching**: Location and weather data cached to reduce API calls
+- **Flat JSON Response**: Clean, simple response structure
+- **Admin Interface**: View cached data at `/admin/`
 
 ## API Documentation
 
@@ -58,7 +70,8 @@ curl "http://127.0.0.1:8000/api/weather/?pincode=411014&date=2025-09-03"
 
 ## Notes
 
-- **Today**: Current weather with sunrise/sunset
+- **Today**: Current weather data
 - **1-5 days future**: Weather forecast
 - **Past dates**: Returns 402 error (requires paid plan)
 - **>5 days future**: Returns 400 error (not available)
+- **Caching**: Locations cached permanently, weather cached 30min (current) / 6hrs (forecast)

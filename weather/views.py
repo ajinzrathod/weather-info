@@ -1,9 +1,11 @@
 import requests
 from datetime import datetime, timedelta
 from django.conf import settings
+from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from drf_spectacular.utils import extend_schema, OpenApiParameter
+from .models import Location, WeatherCache
 
 
 class WeatherAPIView(APIView):
@@ -29,24 +31,41 @@ class WeatherAPIView(APIView):
         except ValueError:
             return Response({'error': 'Invalid date format. Use YYYY-MM-DD'}, status=400)
         
-        # Get location coordinates
-        coordinates = self._get_coordinates(pincode)
-        if 'error' in coordinates:
-            return Response(coordinates, status=coordinates.get('status', 500))
+        location = self._get_or_create_location(pincode)
+        if isinstance(location, dict) and 'error' in location:
+            return Response(location, status=location.get('status', 500))
         
-        weather_data = self._get_weather_data(coordinates, date_obj)
+        weather_data = self._get_cached_weather_data(location, date_obj)
         if 'error' in weather_data:
             return Response(weather_data, status=weather_data.get('status', 500))
         
         return Response({
             'pincode': pincode,
             'date': date_str,
-            'location': coordinates['name'],
-            'coordinates': {'latitude': coordinates['lat'], 'longitude': coordinates['lon']},
-            'weather': weather_data
+            'location_name': location.name,
+            'latitude': location.latitude,
+            'longitude': location.longitude,
+            **weather_data
         })
     
-    def _get_coordinates(self, pincode):
+    def _get_or_create_location(self, pincode):
+        try:
+            location = Location.objects.get(pincode=pincode)
+            return location
+        except Location.DoesNotExist:
+            coordinates = self._fetch_coordinates_from_api(pincode)
+            if 'error' in coordinates:
+                return coordinates
+            
+            location = Location.objects.create(
+                pincode=pincode,
+                name=coordinates['name'],
+                latitude=coordinates['lat'],
+                longitude=coordinates['lon']
+            )
+            return location
+    
+    def _fetch_coordinates_from_api(self, pincode):
         url = f"{settings.OPENWEATHER_BASE_URL.replace('/data/2.5', '/geo/1.0')}/zip"
         params = {'zip': f"{pincode},IN", 'appid': settings.OPENWEATHER_API_KEY}
         
@@ -60,7 +79,7 @@ class WeatherAPIView(APIView):
         except requests.RequestException:
             return {'error': 'Error connecting to weather service', 'status': 500}
     
-    def _get_weather_data(self, coordinates, date_obj):
+    def _get_cached_weather_data(self, location, date_obj):
         today = datetime.now().date()
         query_date = date_obj.date()
         days_diff = (query_date - today).days
@@ -70,10 +89,35 @@ class WeatherAPIView(APIView):
         elif days_diff > 5:
             return {'error': 'Weather forecast beyond 5 days is not available.', 'status': 400}
         
-        lat, lon = coordinates['lat'], coordinates['lon']
-        endpoint = 'weather' if days_diff == 0 else 'forecast'
+        is_current = days_diff == 0
+        
+        try:
+            cached_weather = WeatherCache.objects.get(location=location, date=query_date)
+            if not cached_weather.is_stale():
+                return cached_weather.to_dict()
+            else:
+                cached_weather.delete()
+        except WeatherCache.DoesNotExist:
+            pass
+        
+        weather_data = self._fetch_weather_from_api(location, date_obj, is_current)
+        if 'error' in weather_data:
+            return weather_data
+        
+        self._cache_weather_data(location, query_date, weather_data, is_current)
+        
+        return weather_data
+    
+    def _fetch_weather_from_api(self, location, date_obj, is_current):
+        query_date = date_obj.date()
+        endpoint = 'weather' if is_current else 'forecast'
         url = f"{settings.OPENWEATHER_BASE_URL}/{endpoint}"
-        params = {'lat': lat, 'lon': lon, 'appid': settings.OPENWEATHER_API_KEY, 'units': 'metric'}
+        params = {
+            'lat': location.latitude, 
+            'lon': location.longitude, 
+            'appid': settings.OPENWEATHER_API_KEY, 
+            'units': 'metric'
+        }
         
         try:
             response = requests.get(url, params=params, timeout=10)
@@ -82,7 +126,7 @@ class WeatherAPIView(APIView):
             
             data = response.json()
             
-            if days_diff == 0:
+            if is_current:
                 weather = data
             else:
                 forecasts = [f for f in data['list'] 
@@ -92,42 +136,50 @@ class WeatherAPIView(APIView):
                 # Find forecast for target date (prefer midday)
                 weather = min(forecasts, key=lambda f: abs(datetime.fromtimestamp(f['dt']).hour - 12))
             
-            return self._format_weather_data(weather, days_diff == 0)
+            return self._format_weather_data(weather, is_current)
         except requests.RequestException:
             return {'error': 'Error connecting to weather service', 'status': 500}
     
-    def _format_weather_data(self, weather, is_current):
+    def _cache_weather_data(self, location, date, weather_data, is_current):
+        try:
+            cache_data = {
+                'location': location,
+                'date': date,
+                'is_current_weather': is_current,
+                'temperature_current': weather_data['temperature_current'],
+                'temperature_feels_like': weather_data['temperature_feels_like'],
+                'temperature_min': weather_data['temperature_min'],
+                'temperature_max': weather_data['temperature_max'],
+                'humidity': weather_data['humidity'],
+                'pressure': weather_data['pressure'],
+                'wind_speed': weather_data['wind_speed'],
+                'weather_main': weather_data['weather_main'],
+                'weather_description': weather_data['weather_description'],
+                'weather_icon': weather_data['weather_icon'],
+                'clouds': weather_data['clouds'],
+            }
+            
+            WeatherCache.objects.create(**cache_data)
+        except Exception as e:
+            # If caching fails, I continue without caching (So I don't break the API to show results)
+            print(f"Failed to cache weather data: {e}")
+    
+    def _format_weather_data(self, weather):
         """Format weather data response."""
         main = weather['main']
         wind = weather['wind']
         weather_info = weather['weather'][0]
         
-        result = {
-            'temperature': {
-                'current': main['temp'],
-                'feels_like': main['feels_like'],
-                'min': main['temp_min'],
-                'max': main['temp_max']
-            },
+        return {
+            'temperature_current': main['temp'],
+            'temperature_feels_like': main['feels_like'],
+            'temperature_min': main['temp_min'],
+            'temperature_max': main['temp_max'],
             'humidity': main['humidity'],
             'pressure': main['pressure'],
-            'visibility': weather.get('visibility', 'N/A'),
-            'wind': {'speed': wind['speed'], 'direction': wind.get('deg', 'N/A')},
-            'weather': {
-                'main': weather_info['main'],
-                'description': weather_info['description'],
-                'icon': weather_info['icon']
-            },
+            'wind_speed': wind['speed'],
+            'weather_main': weather_info['main'],
+            'weather_description': weather_info['description'],
+            'weather_icon': weather_info['icon'],
             'clouds': weather['clouds']['all']
         }
-        
-        if is_current:
-            sys_data = weather['sys']
-            result.update({
-                'sunrise': datetime.fromtimestamp(sys_data['sunrise']).strftime('%H:%M:%S'),
-                'sunset': datetime.fromtimestamp(sys_data['sunset']).strftime('%H:%M:%S')
-            })
-        else:
-            result['precipitation_chance'] = weather.get('pop', 0) * 100
-        
-        return result
